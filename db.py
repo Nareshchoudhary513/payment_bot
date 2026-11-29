@@ -193,6 +193,16 @@ async def get_user(telegram_id: int) -> dict | None:
     return await db.users.find_one({"telegram_id": telegram_id})
 
 
+async def cancel_subscription(telegram_id: int) -> dict | None:
+    """Immediately expire an active subscription; return its previous document."""
+    now = datetime.now(timezone.utc)
+    return await db.users.find_one_and_update(
+        {"telegram_id": telegram_id, "expires_at": {"$gt": now}},
+        {"$set": {"expires_at": now, "updated_at": now}},
+        return_document=ReturnDocument.BEFORE,
+    )
+
+
 async def activate(order_id: str, utr: str | None, telegram_id: int,
                    plan: Plan, amount_paise: int) -> datetime | None:
     """Record the payment and extend the subscription.

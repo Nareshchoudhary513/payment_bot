@@ -28,6 +28,8 @@ async def lifespan(app: FastAPI):
     await db.init_indexes()
     tg = build_application()
     await tg.initialize()
+    if tg.post_init is not None:
+        await tg.post_init(tg)
     await tg.start()
     await tg.updater.start_polling()
     app.state.bot = tg.bot

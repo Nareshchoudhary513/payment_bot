@@ -5,14 +5,17 @@ import re
 import secrets
 from datetime import datetime, timezone
 
-from telegram import CopyTextButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram import (BotCommand, BotCommandScopeAllPrivateChats,
+                     BotCommandScopeChat, CopyTextButton, InlineKeyboardMarkup,
+                     InputMediaPhoto, MenuButtonCommands, Update)
 from telegram.error import TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
 import db
 from config import (ADMIN_IDS, BOT_TOKEN, ORDER_VALIDITY_MINUTES, PAYEE_NAME, PAYMENT_MODE,
-                    PLANS, POLL_INTERVAL_SECONDS, POLL_QR, SUPPORT_USERNAME, UPI_ID)
+                    LINK_BOT_USERNAME, Plan, PLANS, POLL_INTERVAL_SECONDS,
+                    POLL_QR, UPI_ID)
 from qrcrop import crop_qr
 from service import IST, complete_order, handle_razorpay_credit, remove_qr_message
 from style import bar, button, esc, panel, row, sc, status_panel
@@ -47,8 +50,28 @@ def plans_text(notice: str = "") -> str:
         "✅ Plan activates automatically after payment."]))
 
 
+def _user_commands() -> list[BotCommand]:
+    return [
+        BotCommand("start", "Show available plans"),
+        BotCommand("status", "Check your subscription"),
+        BotCommand("paysupport", "Get help with a payment"),
+    ]
+
+
+def _admin_commands() -> list[BotCommand]:
+    return _user_commands() + [
+        BotCommand("admin", "Manage subscriptions"),
+        BotCommand("grant", "Manually activate a user's plan"),
+    ]
+
+
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(plans_text(), parse_mode="HTML", reply_markup=plans_keyboard())
+    if (update.effective_chat.type == "private"
+            and update.effective_user.id in ADMIN_IDS):
+        await ctx.bot.set_my_commands(
+            _admin_commands(),
+            scope=BotCommandScopeChat(chat_id=update.effective_chat.id))
 
 
 async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -61,17 +84,31 @@ async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             panel("no active plan", f"<i>{sc('use /start to subscribe')}</i>"), parse_mode="HTML")
 
 
-def support_text(order: dict | None = None) -> str:
-    who = f"@{esc(SUPPORT_USERNAME)}" if SUPPORT_USERNAME else "the admin"
-    ref = f"\nYour Order ID: <code>{order['order_id']}</code>" if order else ""
-    return (f"<b>Payment support</b>\n\nIf the QR didn't work or your plan wasn't activated, contact {who} "
-            f"and send your payment proof (screenshot + UTR number){ref}\n\n"
-            f"<i>Don't pay twice: tap \"Check Payment Status\" first.</i>")
+def support_text(order: dict | None = None, user_id: int | None = None) -> str:
+    link_bot = f"@{LINK_BOT_USERNAME}" if LINK_BOT_USERNAME else "Link Bot"
+    user_id = user_id or (order.get("telegram_id") if order else None)
+    lines = [
+        "💳 Payment Bot handles subscriptions and payments.",
+        f"🔗 {esc(link_bot)} finds destinations for supported links.",
+        "",
+        '<b>🆘 Contact: <a href="https://t.me/Demon576_bot">@Demon576_bot</a></b>',
+        row("👤", "user ID", user_id or "not available"),
+        row("📝", "issue", "brief description"),
+        "<i>Paid? Include your UTR/reference. Screenshot optional.</i>",
+    ]
+    if order:
+        plan = PLANS.get(order.get("plan"))
+        if plan:
+            lines.insert(4, row("📦", "plan", plan.name))
+        if order.get("order_id"):
+            lines.insert(5, row("🧾", "order ID", order["order_id"]))
+    return panel("payment support", *lines)
 
 
 async def cmd_paysupport(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     order = await db.latest_unpaid_order(update.effective_user.id)
-    await update.message.reply_text(support_text(order), parse_mode="HTML")
+    await update.message.reply_text(
+        support_text(order, update.effective_user.id), parse_mode="HTML")
 
 
 # ====================== QR message (caption + buttons) ======================
@@ -337,13 +374,240 @@ async def on_utr(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await complete_order(ctx.bot, claimed, credit_id=credit["_id"], utr=utr)
 
 
+def _payment_admin_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [button("➕ Activate subscription", style="success",
+                callback_data="payadmin:activate")],
+        [button("➖ Cancel subscription", style="danger",
+                callback_data="payadmin:revoke")],
+    ])
+
+
+def _payment_admin_cancel_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        button("✖ Cancel", style="danger", callback_data="payadmin:back")
+    ]])
+
+
+def _payment_admin_plan_markup() -> InlineKeyboardMarkup:
+    rows = [
+        [button(f"{plan.name} · {plan.days} days · ₹{plan.price_inr}",
+                callback_data=f"payadmin:plan:{plan.key}")]
+        for plan in PLANS.values()
+    ]
+    rows.append([button("✖ Cancel", style="danger", callback_data="payadmin:back")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _payment_admin_confirm_revoke_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [button("❌ Confirm cancellation", style="danger",
+                callback_data="payadmin:confirm_revoke")],
+        [button("Keep subscription", callback_data="payadmin:back")],
+    ])
+
+
+async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    ctx.user_data.pop("payment_admin_action", None)
+    ctx.user_data.pop("payment_admin_user_id", None)
+    await ctx.bot.set_my_commands(
+        _admin_commands(),
+        scope=BotCommandScopeChat(chat_id=update.effective_chat.id))
+    await update.message.reply_text(
+        panel("payment admin", "Manage user subscriptions."),
+        parse_mode="HTML",
+        reply_markup=_payment_admin_markup())
+
+
+async def on_payment_admin_callback(update: Update,
+                                    ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if (not query.message or query.message.chat.type != "private"
+            or query.from_user.id not in ADMIN_IDS):
+        await query.answer("Admins only.", show_alert=True)
+        return
+
+    await query.answer()
+    action = query.data.removeprefix("payadmin:")
+    if action == "back":
+        ctx.user_data.pop("payment_admin_action", None)
+        ctx.user_data.pop("payment_admin_user_id", None)
+        await query.edit_message_text(
+            panel("payment admin", "Manage user subscriptions."),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_markup())
+        return
+
+    if action == "activate":
+        ctx.user_data["payment_admin_action"] = "user_id"
+        ctx.user_data.pop("payment_admin_user_id", None)
+        await query.edit_message_text(
+            panel("activate subscription", "Send the user's numeric Telegram ID."),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_cancel_markup())
+        return
+
+    if action == "revoke":
+        ctx.user_data["payment_admin_action"] = "revoke_user_id"
+        ctx.user_data.pop("payment_admin_user_id", None)
+        await query.edit_message_text(
+            panel("cancel subscription",
+                  "Send the user's numeric Telegram ID.",
+                  "",
+                  "<i>Access will end immediately after confirmation.</i>"),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_cancel_markup())
+        return
+
+    if action == "confirm_revoke":
+        user_id = ctx.user_data.get("payment_admin_user_id")
+        if (ctx.user_data.get("payment_admin_action") != "confirm_revoke"
+                or not user_id):
+            await query.edit_message_text(
+                panel("admin panel", "Start again with /admin."),
+                parse_mode="HTML",
+                reply_markup=_payment_admin_markup())
+            return
+
+        previous = await db.cancel_subscription(user_id)
+        ctx.user_data.pop("payment_admin_action", None)
+        ctx.user_data.pop("payment_admin_user_id", None)
+        if previous is None:
+            await query.edit_message_text(
+                panel("no active subscription",
+                      row("👤", "user ID", user_id),
+                      "No active subscription was found."),
+                parse_mode="HTML",
+                reply_markup=_payment_admin_markup())
+            return
+
+        plan = PLANS.get(previous.get("plan"))
+        plan_name = plan.name if plan else previous.get("plan", "Unknown")
+        await query.edit_message_text(
+            panel(
+                "subscription cancelled",
+                row("👤", "user ID", user_id),
+                row("📦", "plan", plan_name),
+                row("✅", "access", "ended immediately"),
+            ),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_markup())
+        return
+
+    if action.startswith("plan:"):
+        user_id = ctx.user_data.get("payment_admin_user_id")
+        plan = PLANS.get(action.split(":", 1)[1])
+        if (ctx.user_data.get("payment_admin_action") != "plan"
+                or not user_id or plan is None):
+            await query.edit_message_text(
+                panel("admin panel", "Start again with /admin."),
+                parse_mode="HTML",
+                reply_markup=_payment_admin_markup())
+            return
+
+        expires = await _activate_subscription(user_id, plan)
+        ctx.user_data.pop("payment_admin_action", None)
+        ctx.user_data.pop("payment_admin_user_id", None)
+        if expires is None:
+            await query.edit_message_text(
+                panel("activation failed", "The subscription was not activated. Please try again."),
+                parse_mode="HTML",
+                reply_markup=_payment_admin_markup())
+            return
+
+        await query.edit_message_text(
+            panel(
+                "subscription activated",
+                row("👤", "user ID", user_id),
+                row("📦", "plan", plan.name),
+                row("⏳", "expires", f"{expires.astimezone(IST):%d %b %Y, %I:%M %p} IST"),
+            ),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_markup())
+
+
+async def on_payment_admin_text(update: Update,
+                                ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    action = ctx.user_data.get("payment_admin_action")
+    if not action:
+        if PAYMENT_MODE == "upi_sms" and UTR_RE.fullmatch(update.message.text or ""):
+            await on_utr(update, ctx)
+        return
+
+    text = update.message.text.strip()
+    if action in ("user_id", "revoke_user_id"):
+        if not text.isdigit() or int(text) <= 0:
+            await update.message.reply_text(
+                "❌ Send a positive numeric Telegram user ID.",
+                reply_markup=_payment_admin_cancel_markup())
+            return
+
+        user_id = int(text)
+        ctx.user_data["payment_admin_user_id"] = user_id
+        if action == "revoke_user_id":
+            user = await db.get_user(user_id)
+            expires_at = user.get("expires_at") if user else None
+            if (not user or not isinstance(expires_at, datetime)
+                    or expires_at <= datetime.now(timezone.utc)):
+                ctx.user_data.pop("payment_admin_action", None)
+                ctx.user_data.pop("payment_admin_user_id", None)
+                await update.message.reply_text(
+                    panel("no active subscription",
+                          row("👤", "user ID", user_id),
+                          "No active subscription was found."),
+                    parse_mode="HTML",
+                    reply_markup=_payment_admin_markup())
+                return
+
+            plan = PLANS.get(user.get("plan"))
+            plan_name = plan.name if plan else user.get("plan", "Unknown")
+            ctx.user_data["payment_admin_action"] = "confirm_revoke"
+            await update.message.reply_text(
+                panel(
+                    "confirm cancellation",
+                    row("👤", "user ID", user_id),
+                    row("📦", "plan", plan_name),
+                    row("⏳", "expires", f"{expires_at.astimezone(IST):%d %b %Y, %I:%M %p} IST"),
+                    "",
+                    "<i>This ends access immediately.</i>",
+                ),
+                parse_mode="HTML",
+                reply_markup=_payment_admin_confirm_revoke_markup())
+            return
+
+        ctx.user_data["payment_admin_action"] = "plan"
+        await update.message.reply_text(
+            panel("select plan", row("👤", "user ID", user_id),
+                  "Choose the plan to activate."),
+            parse_mode="HTML",
+            reply_markup=_payment_admin_plan_markup())
+        return
+
+    if action == "plan":
+        await update.message.reply_text(
+            "Choose a plan using the buttons, or cancel to stop.",
+            reply_markup=_payment_admin_plan_markup())
+    else:
+        await update.message.reply_text(
+            "Use the buttons to confirm or cancel the subscription change.",
+            reply_markup=_payment_admin_confirm_revoke_markup())
+
+
+async def _activate_subscription(telegram_id: int, plan: Plan) -> datetime | None:
+    return await db.activate(
+        f"grant-{secrets.token_hex(8)}", None, telegram_id, plan, 0)
+
+
 async def cmd_grant(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin: /grant <telegram_id> <plan_key>  (manual activation, e.g. after a manual payment)"""
     if len(ctx.args) != 2 or not ctx.args[0].isdigit() or ctx.args[1] not in PLANS:
         await update.message.reply_text(f"Usage: /grant <telegram_id> <{'|'.join(PLANS)}>")
         return
     plan = PLANS[ctx.args[1]]
-    expires = await db.activate(f"grant-{secrets.token_hex(4)}", None, int(ctx.args[0]), plan, 0)
+    expires = await _activate_subscription(int(ctx.args[0]), plan)
+    if expires is None:
+        await update.message.reply_text("❌ Subscription was not activated. Please retry.")
+        return
     await update.message.reply_text(f"✅ {plan.name} until {expires.astimezone(IST):%d %b %Y} IST")
 
 
@@ -400,9 +664,16 @@ async def tick_orders(ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 log.exception("tick_orders: failed for order %s", order.get("order_id"))
 
 
+async def _post_init(app: Application) -> None:
+    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    await app.bot.set_my_commands(
+        _user_commands(), scope=BotCommandScopeAllPrivateChats())
+
+
 def build_application() -> Application:
     app = (Application.builder().token(BOT_TOKEN)
            .read_timeout(30).write_timeout(30).connect_timeout(15).pool_timeout(15)   # default 5s is too short for photo uploads
+           .post_init(_post_init)
            .build())
     if app.job_queue is None:
         raise RuntimeError('Install with: pip install "python-telegram-bot[job-queue]"')
@@ -417,7 +688,12 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("paysupport", cmd_paysupport))
+    app.add_handler(CommandHandler("admin", cmd_admin, filters=admin))
     app.add_handler(CommandHandler("grant", cmd_grant, filters=admin))
+    app.add_handler(CallbackQueryHandler(
+        on_payment_admin_callback, pattern=r"^payadmin:"))
+    app.add_handler(MessageHandler(
+        admin & filters.TEXT & ~filters.COMMAND, on_payment_admin_text))
     app.add_handler(CallbackQueryHandler(on_buy, pattern=r"^buy:"))
     app.add_handler(CallbackQueryHandler(on_paid, pattern=r"^paid:"))
     app.add_handler(CallbackQueryHandler(on_manual, pattern=r"^manual:"))
