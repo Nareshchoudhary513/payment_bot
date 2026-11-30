@@ -44,7 +44,7 @@ async def create_qr(plan: Plan, telegram_id: int, order_id: str, validity_min: i
         "usage": "single_use",
         "fixed_amount": True,
         "payment_amount": plan.price_inr * 100,  # paise
-        "description": f"{plan.name} subscription ({plan.days} days)",
+        "description": f"{plan.name} subscription",
         "close_by": int(time.time()) + max(validity_min, 3) * 60,   # Razorpay needs >= 2 min
         "notes": {"telegram_id": str(telegram_id), "plan": plan.key, "order_id": order_id},
     }

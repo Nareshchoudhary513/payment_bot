@@ -60,7 +60,7 @@ async def complete_order(bot: Bot, order: dict, *, credit_id=None, utr: str | No
     text = (
         "<u><b>Plan Update</b></u>\n\n"
         "Your account has been <b>Verified</b> in the following plan:\n"
-        f"<blockquote>{esc(plan.name)} - {plan.days}d</blockquote>\n"
+        f"<blockquote>{esc(plan.name)}</blockquote>\n"
         f"<b>Paid:</b> ₹{fmt_amount(order['amount_paise'])}\n"
         f"<b>Active until:</b> {expires_at.astimezone(IST):%d %b %Y, %I:%M %p} IST\n\n"
         "<i>Go back to the link bot and send your link again.</i>"

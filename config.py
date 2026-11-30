@@ -50,7 +50,7 @@ MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB = os.getenv("MONGO_DB", "subbot")
 
 # Shown by /paysupport and the "Pay Manually (If Failed)" button, e.g. SUPPORT_USERNAME=YourSupportUsername
-SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "").lstrip("@")
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "Demon576_bot").lstrip("@")
 
 # Optional: after payment, show a button that opens the link bot
 LINK_BOT_USERNAME = os.getenv("LINK_BOT_USERNAME", "").lstrip("@")
@@ -65,15 +65,14 @@ class Plan:
     name: str
     price_inr: int    # whole rupees
     days: int
-    badge: str = ""   # e.g. "🔥 BEST VALUE" (shown in the plan list, button turns green)
 
 
 # >>> EDIT YOUR PLANS HERE <<<  (upi_sms mode: keep prices at least ₹1 apart)
 PLANS: dict[str, Plan] = {
     p.key: p
     for p in (
-        Plan("basic", "Basic", 1, 7),
-        Plan("pro", "Pro", 49, 30, "🔥 BEST VALUE"),
-        Plan("max", "Max", 99, 90),
+        Plan("basic", "1 Month", 1, 28),
+        Plan("pro", "2 Months", 49, 56),
+        Plan("max", "3 Months", 89, 84),
     )
 }

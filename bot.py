@@ -15,7 +15,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 import db
 from config import (ADMIN_IDS, BOT_TOKEN, ORDER_VALIDITY_MINUTES, PAYEE_NAME, PAYMENT_MODE,
                     LINK_BOT_USERNAME, Plan, PLANS, POLL_INTERVAL_SECONDS,
-                    POLL_QR, UPI_ID)
+                    POLL_QR, SUPPORT_USERNAME, UPI_ID)
 from qrcrop import crop_qr
 from service import IST, complete_order, handle_razorpay_credit, remove_qr_message
 from style import bar, button, esc, panel, row, sc, status_panel
@@ -34,16 +34,14 @@ _buying: set[int] = set()        # users whose QR is being generated right now (
 
 # ====================== plans / status ======================
 def plans_keyboard() -> InlineKeyboardMarkup:
-    rows = [[button(f"⚡ {p.name} · ₹{p.price_inr} · {p.days}d" + (" ⭐" if p.badge else ""),
-                    style="success" if p.badge else "primary",   # green = best value
+    rows = [[button(f"⚡ {p.name} · ₹{p.price_inr}",
                     callback_data=f"buy:{p.key}")]
             for p in PLANS.values()]
     return InlineKeyboardMarkup(rows)
 
 
 def plans_text(notice: str = "") -> str:
-    lines = [f"▸ <b>{esc(p.name)}</b> · ₹{p.price_inr} · {p.days} Days"
-             + (f"  {esc(p.badge)}" if p.badge else "") for p in PLANS.values()]
+    lines = [f"▸ <b>{esc(p.name)}</b> · ₹{p.price_inr}" for p in PLANS.values()]
     return "\n".join(filter(None, [
         notice, "<b>Choose your plan</b>", "", *lines, "",
         "📌 <i>If you already have a plan, buying again will extend it automatically</i>",
@@ -91,7 +89,8 @@ def support_text(order: dict | None = None, user_id: int | None = None) -> str:
         "💳 Payment Bot handles subscriptions and payments.",
         f"🔗 {esc(link_bot)} finds destinations for supported links.",
         "",
-        '<b>🆘 Contact: <a href="https://t.me/Demon576_bot">@Demon576_bot</a></b>',
+        f'<b>🆘 Contact: <a href="https://t.me/{SUPPORT_USERNAME}">'
+        f'@{esc(SUPPORT_USERNAME)}</a></b>',
         row("👤", "user ID", user_id or "not available"),
         row("📝", "issue", "brief description"),
         "<i>Paid? Include your UTR/reference. Screenshot optional.</i>",
@@ -125,7 +124,7 @@ def order_caption(order: dict, plan, remaining: float) -> str:
     lines = [
         f"<b>User:</b> <a href=\"tg://user?id={uid}\">{esc(name)}</a> (<code>{uid}</code>)",
         f"<b>{amount_label}:</b> ₹{fmt_amount(order['amount_paise'])}",
-        f"<b>Duration:</b> {plan.days} Days",
+        f"<b>Duration:</b> {esc(plan.name)}",
         f"<b>Plan Name:</b> {esc(plan.name)}",
         f"<b>Time Left:</b> {_mmss(remaining)}  {bar(remaining, total)}",
     ]
